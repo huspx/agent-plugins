@@ -5,6 +5,7 @@ import { access, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile 
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { VERIFIED_OMP_VERSION } from '../plugins/omp-magpie/src/compatibility.ts';
 import { fixtureKeys, startFixture } from './smoke-fixture.mjs';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -148,7 +149,9 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
     '--no-session',
     '--no-skills',
     '--no-rules',
-    ...(strictTools ? ['--tools', 'task,smoke_strict'] : ['--no-tools']),
+    // 19.8.2 的 --no-tools 会禁用扩展且与 -e 互斥，普通探针只开放只读工具。
+    '--tools',
+    strictTools ? 'task,smoke_strict' : 'read',
     '--no-lsp',
     '--model',
     'magpie/smoke-static',
@@ -278,9 +281,9 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
     const traffic = fixture.requests.slice(trafficFrom);
     assert(
       traffic.filter(request => request.path.includes('/v1/magpie/')).every(request =>
-        /\/v1\/magpie\/(quotas|limit)$/.test(request.path) && !request.generation
+        /\/v1\/magpie\/(quotas|limit|accounts)$/.test(request.path) && !request.generation
       ),
-      'native /usage management requests only read quotas and key budgets without redemption or model generation',
+      'native /usage only reads quotas, accounts and key budgets without refresh, redemption or generation',
     );
     passed('builtin /usage command_output and same-id agentInvoked:false response');
     return output.text;
@@ -347,6 +350,7 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
     const request = traffic.find(row => row.path === route && row.tools?.some(tool => tool.name === 'task'));
     assert(request, `${phase} ${api} sends real task request to ${route}`);
     assert.equal(request.tools.find(tool => tool.name === 'task').strict, false, `${phase} ${api} task strict false`);
+    assert.equal(request.affinity, api === 'responses', `${phase} only Responses sends session affinity`);
     assert.equal(
       request.tools.find(tool => tool.name === 'smoke_strict')?.strict,
       true,
@@ -357,6 +361,24 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
       `${phase} ${api} executes a real local child`,
     );
     passed(`${phase} ${api} sends task false and control true and receives the real child result`);
+  }
+  // OMP 19 的扩展命令在进入 handler 时即可应答，交互提交与缓存重读在 prompt_result 前完成。
+  async function awaitCommand(command, label) {
+    const response = await waitFor(
+      value => value.type === 'response' && value.id === command.id,
+      `${label} admission`,
+      45000,
+      command.from,
+    );
+    assert.equal(response.success, true, safe(JSON.stringify(response)));
+    if (response.data?.agentInvoked !== false) {
+      await waitFor(
+        value => value.type === 'prompt_result' && value.id === command.id,
+        `${label} completion`,
+        45000,
+        command.from,
+      );
+    }
   }
   async function setup({ cancel = false, expectedRoot = '/prefix/a' } = {}) {
     const generationBefore = fixture.requests.filter(request => request.generation).length;
@@ -384,19 +406,45 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
     );
     passed('RPC setup selects actual registry provider and prefills non-secret connection summary');
     answer(summary, { value: cancel ? '取消' : '确认连接' });
-    const response = await waitFor(
-      value => value.type === 'response' && value.id === command.id,
-      'same-id setup response',
-      45000,
-      command.from,
-    );
-    assert.equal(response.success, true, safe(JSON.stringify(response)));
+    await awaitCommand(command, 'setup');
     assert.equal(
       fixture.requests.filter(request => request.generation).length,
       generationBefore,
       'setup must not make model generation requests',
     );
     passed(`RPC setup ${cancel ? 'cancellation' : 'confirmation'} completes without invoking the agent`);
+  }
+  async function refresh(cancel) {
+    const start = fixture.requests.length;
+    const command = await send('prompt', { message: '/magpie refresh' });
+    const picker = await waitFor(
+      value => value.type === 'extension_ui_request' && value.method === 'select',
+      'quota refresh picker',
+      10000,
+      command.from,
+    );
+    const selected = picker.options.find(item => item.includes('office/codex'));
+    assert(selected && !selected.includes('fixture-account'));
+    child.stdin.write(
+      `${JSON.stringify({ type: 'extension_ui_response', id: picker.id, value: cancel ? '取消' : selected })}\n`,
+    );
+    await awaitCommand(command, 'quota refresh');
+    const traffic = fixture.requests.slice(start);
+    const posts = traffic.filter(row => row.path.endsWith('/quotas/refresh'));
+    const notices = messages.slice(command.from).filter(frame => frame.method === 'notify');
+    assert.equal(posts.length, cancel ? 0 : 1, safe(JSON.stringify(notices)));
+    if (!cancel) {
+      assert(traffic.slice(traffic.indexOf(posts[0]) + 1).some(row => row.path === '/local/v1/magpie/quotas'));
+      assert(
+        notices.some(frame => frame.message?.includes('已重读')),
+        safe(JSON.stringify(notices)),
+      );
+    }
+    passed(
+      cancel
+        ? 'quota refresh cancellation sends no POST'
+        : 'quota refresh rereads native usage after a single scoped POST',
+    );
   }
   async function nativeLogin() {
     let command = await send('get_login_providers');
@@ -453,7 +501,7 @@ async function rpc(isolation, { direct = false, strictTools = false } = {}) {
     }
   }
   await waitFor(value => value.type === 'ready', 'RPC ready');
-  return { usage, runProbe, promptHook, strictTask, selectModel, setup, nativeLogin, close };
+  return { usage, runProbe, promptHook, strictTask, selectModel, setup, refresh, nativeLogin, close };
 }
 
 async function installedPackage(home, version) {
@@ -493,8 +541,10 @@ try {
   await cp(join(repository, 'plugins/omp-magpie'), join(runtimeSource, 'plugins/omp-magpie'), { recursive: true });
   const market = await environment('marketplace');
   const version = (await cli(market, ['--version'])).trim();
-  assert.match(version, /^(?:omp[\/\s])?v?18\.12\.6$/, 'standalone OMP version must be exactly 18.12.6');
-  console.log(`Standalone OMP: ${executable}; version: 18.12.6; isolated PATH has no Bun installation requirement`);
+  assert.equal(version.replace(/^(?:omp[\/\s])?v?/, ''), VERIFIED_OMP_VERSION, 'standalone OMP 验收版本不匹配');
+  console.log(
+    `Standalone OMP: ${executable}; version: ${VERIFIED_OMP_VERSION}; isolated PATH has no Bun installation requirement`,
+  );
   const source = join(workspace, 'marketplace-source');
   await mkdir(join(source, '.omp-plugin'), { recursive: true });
   await cp(join(repository, '.omp-plugin/marketplace.json'), join(source, '.omp-plugin/marketplace.json'));
@@ -579,7 +629,8 @@ try {
       '--no-session',
       '--no-skills',
       '--no-rules',
-      '--no-tools',
+      '--tools',
+      'read',
       '--no-lsp',
       '--model',
       'magpie/smoke-static',
@@ -650,10 +701,23 @@ try {
   passed('real setup follows OMP provider updates, preserves settings and avoids generation');
 
   const sdk = await environment('sdk');
-  // 强制同步 task 和 structured yield，避免异步完成唤醒与前一轮 RPC 事件混淆。
+  // 19.8.2 按 agent 的 blocking 决定是否同步返回。让真实 task 在同一轮 RPC 中拿到子任务的 yield。
+  await mkdir(join(sdk.agentDir, 'agents'), { recursive: true });
+  await writeFile(
+    join(sdk.agentDir, 'agents', 'smoke-child.md'),
+    `---
+name: smoke-child
+description: Return the local fixture result.
+blocking: true
+output:
+  type: string
+---
+Return the result with yield.
+`,
+  );
   await writeFile(
     join(sdk.agentDir, 'config.yml'),
-    JSON.stringify({ async: { enabled: false }, task: { structured: true, batch: false } }),
+    JSON.stringify({ extendedContext: true, task: { structured: true, batch: false } }),
   );
   const connections = [
     { providerId: 'magpie' },
@@ -662,7 +726,7 @@ try {
     { providerId: 'smoke-ordinary' },
     { providerId: 'smoke-command' },
     { providerId: 'smoke-literal' },
-    { providerId: 'smoke-created', baseUrl: `${fixture.root}/created`, createProvider: true },
+    { providerId: 'smoke-created', baseUrl: `${fixture.root}/created`, createProvider: true, remoteCompactionV2: true },
   ];
   // Direct extension mode still reads the public plugin settings helper. Use
   // the same CLI settings route as marketplace installation, then load only
@@ -683,6 +747,8 @@ try {
     for (const api of ['responses', 'completions']) await client.strictTask(api, phase);
   }
   await client.selectModel('magpie', 'smoke-static');
+  await client.refresh(true);
+  await client.refresh(false);
   for (
     const action of [
       'baseline',
@@ -737,14 +803,20 @@ try {
   );
   assert(
     fixture.requests.filter(request => request.path.includes('/v1/magpie/')).every(request =>
-      /\/v1\/magpie\/(quotas|limit)$/.test(request.path) && request.query === '' && !request.generation
+      !request.generation && (
+        (/\/v1\/magpie\/(quotas|limit)$/.test(request.path) && request.query === '')
+        || (request.path.endsWith('/v1/magpie/accounts') && request.query === '?models=1')
+        || (request.path === '/local/v1/magpie/quotas/refresh'
+          && request.query === '?provider=office%2Fcodex&user=fixture-account')
+      )
     ),
-    'all management traffic is read-only quotas or key budgets',
+    'all management traffic is limited to quota, source and budget reads and the selected refresh',
   );
   assert(
     !fixture.requests.some(request => /redeem|exchange|reset-credit|reset_credit/i.test(request.path)),
     'inventory display never redeems reset credits',
   );
+  assert.equal(fixture.requests.filter(row => row.path.endsWith('/quotas/refresh')).length, 1);
   passed('all HTTP traffic uses loopback fixture with non-secret credential classifications');
   console.log(
     `Smoke passed: ${assertionCount} assertions; TUI and future published HTTPS source are separate acceptance steps.`,

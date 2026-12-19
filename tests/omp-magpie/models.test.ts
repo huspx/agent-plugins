@@ -1,7 +1,13 @@
 import type { Api, Model } from '@oh-my-pi/pi-ai';
+import type { ModelRegistry } from '@oh-my-pi/pi-coding-agent/config/model-registry';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mapCatalog } from '../../plugins/omp-magpie/src/models.ts';
+import { mapCatalog, mapMediaCatalog } from '../../plugins/omp-magpie/src/models.ts';
+import {
+  gatewayIdentity,
+  prepareGatewayProvider,
+  verifyGatewayProvider,
+} from '../../plugins/omp-magpie/src/provider.ts';
 
 const root = 'https://gateway.example/prefix';
 const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -183,6 +189,183 @@ test('多阶梯、非法阶梯与一小时缓存保留基础估价并诊断范�
   }]);
   assert.equal(result.models[0]!.cost.longContext!.input, 10);
   assert.match(result.diagnostics.join('\n'), /1 小时缓存/);
+});
+
+test('扩展窗口仅接受大于标准窗口的安全整数', () => {
+  const result = catalog([
+    { id: 'larger', context_window: 272000, max_context_window: 872000 },
+    { id: 'equal', max_context_window: 1000 },
+    { id: 'smaller', max_context_window: 999 },
+    { id: 'fraction', max_context_window: 1000.5 },
+    { id: 'unsafe', max_context_window: Number.MAX_SAFE_INTEGER + 1 },
+    { id: 'missing' },
+  ]);
+  assert.equal(result.models[0]!.contextWindow, 272000);
+  assert.equal(result.models[0]!.maxContextWindow, 872000);
+  for (const model of result.models.slice(1)) assert.equal(model.maxContextWindow, undefined);
+});
+
+test('Responses 独立声明会话亲和、WebSocket 和可选 V2 压缩', () => {
+  const payload = {
+    object: 'list',
+    data: [
+      {
+        object: 'model',
+        id: 'responses',
+        context_window: 1000,
+        max_output_tokens: 200,
+        native_endpoints: ['/v1/responses'],
+      },
+      { object: 'model', id: 'completions', context_window: 1000, max_output_tokens: 200 },
+      {
+        object: 'model',
+        id: 'anthropic',
+        context_window: 1000,
+        max_output_tokens: 200,
+        native_endpoints: ['/v1/messages'],
+      },
+    ],
+  };
+  const disabled = mapCatalog(payload, root, new Map());
+  const enabled = mapCatalog(payload, root, new Map(), true);
+  assert.deepEqual(enabled.models[0]!.compat, {
+    supportsStrictMode: true,
+    promptCacheSessionHeader: 'x-session-affinity',
+  });
+  assert.equal(enabled.models[0]!.preferWebsockets, true);
+  assert.deepEqual(enabled.models[0]!.remoteCompaction, { v2StreamingEnabled: true });
+  assert.equal(disabled.models[0]!.remoteCompaction, undefined);
+  assert.deepEqual(enabled.models[1]!.compat, { supportsStrictMode: true });
+  assert.equal(enabled.models[2]!.compat, undefined);
+  for (const model of enabled.models.slice(1)) {
+    assert.equal(model.preferWebsockets, undefined);
+    assert.equal(model.remoteCompaction, undefined);
+  }
+});
+
+test('媒体目录只接受对应种类和有效完整 ID', () => {
+  const payload = {
+    object: 'list',
+    data: [
+      { object: 'model', kind: 'image', id: 'pi/codex/gpt-image-2' },
+      { object: 'model', kind: 'transcription', id: 'pi/codex/codex-transcribe' },
+      { object: 'model', kind: 'image', id: '  broken' },
+      { object: 'model', kind: 'chat', id: 'chat' },
+      { object: 'other', kind: 'image', id: 'wrong' },
+    ],
+  };
+  const image = mapMediaCatalog(payload, root, 'image');
+  const audio = mapMediaCatalog(payload, root, 'transcription');
+  assert.deepEqual(image.models.map(({ id, kind, api, baseUrl }) => ({ id, kind, api, baseUrl })), [
+    { id: 'pi/codex/gpt-image-2', kind: 'image', api: 'openai-images', baseUrl: `${root}/v1` },
+  ]);
+  assert.deepEqual(audio.models.map(({ id, kind, api }) => ({ id, kind, api })), [
+    { id: 'pi/codex/codex-transcribe', kind: 'stt', api: 'openai-transcriptions' },
+  ]);
+  assert.equal(image.models[0]!.contextWindow, null);
+  assert.equal(audio.models[0]!.maxTokens, null);
+  assert.match(image.diagnostics.join('\n'), /有效 id/);
+  assert.deepEqual(mapMediaCatalog(null, root, 'image').models, []);
+});
+
+test('无鉴权与同名真实 key 的用量和价卡身份互相隔离', () => {
+  assert.notEqual(gatewayIdentity(root, 'magpie'), gatewayIdentity(root, 'magpie', 'keyless'));
+});
+
+test('初始只有 Completions，后续发现的 Responses 可使用已注册的 WebSocket 规则', async t => {
+  const local = 'http://127.0.0.1:3425';
+  const registry = {
+    getProviderBaseUrl: () => `${local}/v1`,
+    authStorage: { keys: { peek: async () => undefined } },
+  } as unknown as ModelRegistry;
+  const chat = { object: 'model', id: 'chat', context_window: 1000, max_output_tokens: 200, magpie_price: extended };
+  const catalog = [chat];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const media = new URL(String(input)).searchParams.has('kind');
+    return Response.json({ object: 'list', data: media ? [] : catalog });
+  });
+  const { config } = await prepareGatewayProvider({ registry, providerId: 'magpie', root: local, notify: assert.fail });
+  const discover = config.fetchDynamicModels!;
+  const first = await discover(undefined);
+  assert.equal(first[0]!.api, 'openai-completions');
+  assert.equal(first[0]!.preferWebsockets, undefined);
+  const rules = config.rules;
+  const responses = { ...chat, id: 'later', native_endpoints: ['/v1/responses'] };
+  catalog.push(responses);
+  const next = await discover(undefined);
+  assert.equal(next[1]!.api, 'openai-responses');
+  assert.equal(next[1]!.preferWebsockets, true);
+  assert.equal(rules?.['supports-websockets'], true);
+});
+
+test('媒体请求失败独立于聊天，刷新继续保留身份与前缀', async t => {
+  const urls: string[] = [];
+  const messages: string[] = [];
+  const registry = {
+    getProviderBaseUrl: () => `${root}/v1`,
+    authStorage: { keys: { peek: async () => 'fixture-key' } },
+  } as unknown as ModelRegistry;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const url = new URL(String(input));
+    urls.push(url.toString());
+    const kind = url.searchParams.get('kind');
+    const initial = urls.length <= 3;
+    if (kind === (initial ? 'image' : 'transcription')) return new Response('', { status: 403 });
+    const data = kind
+      ? [{ object: 'model', kind, id: kind === 'image' ? 'pi/codex/gpt-image-2' : 'pi/codex/codex-transcribe' }]
+      : [{ object: 'model', id: 'chat', context_window: 1000, max_output_tokens: 200 }];
+    return Response.json({ object: 'list', data });
+  });
+  const prepared = await prepareGatewayProvider({
+    registry,
+    providerId: 'magpie',
+    root,
+    apiKey: 'fixture-key',
+    notify: message => messages.push(message),
+  });
+  assert.deepEqual(prepared.models.map(model => model.id), ['chat', 'pi/codex/codex-transcribe']);
+  assert.match(messages.join('\n'), /image/);
+  const fetchDynamic = prepared.config.fetchDynamicModels!;
+  assert.deepEqual((await fetchDynamic('fixture-key')).map(model => model.id), ['chat', 'pi/codex/codex-transcribe']);
+  assert.deepEqual((await fetchDynamic('fixture-key')).map(model => model.id), ['chat', 'pi/codex/gpt-image-2']);
+  assert.match(messages.join('\n'), /transcription/);
+  assert.equal(urls.filter(url => url.includes('kind=image')).length, 2);
+  assert.ok(urls.every(url => url.startsWith(`${root}/v1/models`)));
+  verifyGatewayProvider(
+    {
+      find: (_provider: string, id: string) => id === 'chat' ? prepared.models[0] : undefined,
+    } as unknown as ModelRegistry,
+    prepared,
+  );
+});
+
+test('媒体目录在途时轮换凭据，旧模型不能发布到新身份', async t => {
+  let key = 'first-key';
+  const registry = {
+    getProviderBaseUrl: () => `${root}/v1`,
+    authStorage: { keys: { peek: async () => key } },
+  } as unknown as ModelRegistry;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const kind = new URL(String(input)).searchParams.get('kind');
+    const prefix = new Headers(init?.headers).get('authorization') === 'Bearer first-key' ? 'first' : 'second';
+    const model = kind
+      ? { kind, id: `${prefix}/${kind}` }
+      : { id: 'chat', context_window: 1000, max_output_tokens: 200 };
+    return Response.json({ object: 'list', data: [{ object: 'model', ...model, magpie_price: extended }] });
+  });
+  const { config } = await prepareGatewayProvider({
+    registry,
+    providerId: 'magpie',
+    root,
+    apiKey: key,
+    notify: assert.fail,
+  });
+  const discover = config.fetchDynamicModels!;
+  await discover(key);
+  const pending = discover(key);
+  key = 'second-key';
+  await assert.rejects(pending, /凭据已变化/);
+  assert.deepEqual((await discover(key)).map(model => model.id), ['chat', 'second/image', 'second/transcription']);
 });
 
 test('目录结构错误返回诊断和空模型数组', () => {

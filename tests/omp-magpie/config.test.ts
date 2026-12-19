@@ -18,6 +18,16 @@ test('显式创建保留 bootstrap 地址，认证仍由 OMP 管理', () => {
   );
 });
 
+test('仅创建项允许显式布尔 V2 压缩，附加项即使传 false 也拒绝', () => {
+  const create = { providerId: 'new', createProvider: true, baseUrl: 'http://localhost/prefix' };
+  for (const remoteCompactionV2 of [true, false]) {
+    assert.deepEqual(config([{ ...create, remoteCompactionV2 }]).connections, [{ ...create, remoteCompactionV2 }]);
+    assert.throws(() => config([{ providerId: 'existing', remoteCompactionV2 }]), /remoteCompactionV2/);
+  }
+  for (const remoteCompactionV2 of ['true', 1, null]) {
+    assert.throws(() => config([{ ...create, remoteCompactionV2 }]), /remoteCompactionV2/);
+  }
+});
 test('严格拒绝所有层级未知字段及明文凭据', () => {
   assert.throws(
     () => parseConfig({ unknown: 'fixture-secret' }),
@@ -32,9 +42,13 @@ test('严格拒绝所有层级未知字段及明文凭据', () => {
 
 test('拒绝非法 JSON、类型、重复 ID 与创建约束', () => {
   for (
-    const raw of [{ connections: '[' }, { connections: '{}' }, { connections: [] }, { autoAttach: 'true' }, {
-      connections: 'null',
-    }]
+    const raw of [
+      { connections: '[' },
+      { connections: '{}' },
+      { connections: [] },
+      { autoAttach: 'true' },
+      { connections: 'null' },
+    ]
   ) {
     assert.throws(() => parseConfig(raw), /配置无效/);
   }

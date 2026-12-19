@@ -86,7 +86,7 @@ npm run format:check -- plugins/omp-magpie/src/config.ts
 - API key 不写日志、URL query、插件设置或确认摘要；认证的 env/!command/字面值解析及优先级交 OMP。
 - 原生登录统一隐藏输入，返回原始 apiKey 配置字符串，由宿主保存并在使用时解析；连接不复制认证引用。
 - 普通附加只保存 provider ID，baseUrl 仅作显式创建的启动输入，已有 provider 地址读取 registry；模型元数据由 Magpie 与 OMP 管理。取消不写入，不手改用户的宿主认证、模型配置或 lockfile。
-- 已验收宿主的 `/reload-plugins` 不重新导入 TS 扩展或触发本插件启停；安装、更新、停用和卸载需完整重启。插件设置在 session start/switch 读取，自身 setup 保存后立即应用；不拦截内置命令或伪造热重载。
+- 已验收宿主的 `/reload` 不重新导入 TS 扩展或触发本插件启停；安装、更新、停用和卸载需完整重启。插件设置在 session start/switch 读取，自身 setup 保存后立即应用；不拦截内置命令或伪造热重载。
 
 ## 开发与验证
 
@@ -95,7 +95,7 @@ npm run format:check -- plugins/omp-magpie/src/config.ts
 | 项目 | 约束 |
 | --- | --- |
 | 最低支持的标准 OMP | 18.4.4，允许后续稳定版本加载 |
-| 开发 SDK 与 standalone 验收 | 固定为 18.12.6，不声称其他版本已完成运行验收 |
+| 开发 SDK 与 standalone 验收 | 固定为 19.8.2，不声称其他版本已完成运行验收 |
 | 插件 SDK peer | `@oh-my-pi/pi-coding-agent` 与 `@oh-my-pi/pi-ai` 均声明 `>=18.4.4` 的 optional peer，由宿主提供 |
 
 根 [package.json](package.json) 与 lockfile 保持上述开发 SDK 版本一致。

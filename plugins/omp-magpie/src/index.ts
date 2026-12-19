@@ -1,6 +1,6 @@
 import { defaultRankingStrategy } from '@oh-my-pi/pi-ai/usage/registry';
-import { VERSION } from '@oh-my-pi/pi-coding-agent';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+import { VERSION } from '@oh-my-pi/pi-coding-agent';
 import { resolveConfigValue } from '@oh-my-pi/pi-coding-agent/config/resolve-config-value';
 import { getPluginSettings } from '@oh-my-pi/pi-coding-agent/extensibility/plugins';
 import { createBindingOwner, type HostServices } from './bindings.ts';
@@ -40,7 +40,7 @@ export default async function ompMagpie(pi: ExtensionAPI): Promise<void> {
   };
 
   pi.registerCommand('magpie', {
-    description: '配置 Magpie 用量连接；setup 选择已有 provider，help 查看 CLI 用法',
+    description: 'Magpie 用量连接与配额刷新，setup 配置连接，refresh 选择账号，help 查看用法',
     async handler(args, ctx) {
       current = ctx;
       try {

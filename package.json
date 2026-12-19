@@ -11,11 +11,11 @@
     "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {
-    "@oh-my-pi/pi-ai": "18.12.6",
-    "@oh-my-pi/pi-coding-agent": "18.12.6",
-    "@types/bun": "1.4.4",
-    "@types/node": "26.6.5",
-    "dprint": "0.64.3",
-    "typescript": "7.0.2"
+    "@oh-my-pi/pi-ai": "19.8.2",
+    "@oh-my-pi/pi-coding-agent": "19.8.2",
+    "@types/bun": "1.4.5",
+    "@types/node": "26.6.12",
+    "dprint": "0.67.1",
+    "typescript": "7.1.2"
   }
 }

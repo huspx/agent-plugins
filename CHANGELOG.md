@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.1.3（2026-12-19）
+
+- omp-magpie 新增 `/magpie refresh` 单账号配额刷新，原生 `/usage` 面板展示当前 provider 可见的订阅来源。
+- 插件新建的 provider 支持扩展上下文窗口、图片生成与编辑、听写模型发现和 Responses 会话关联。WebSocket 与 V2 远程压缩可分别启用。已有 provider 保留原模型和认证配置。
+- 开发 SDK 和 standalone 验收版本升级至 OMP 19.8.2，最低加载版本仍为 18.4.4。更新插件后需重启 OMP。
+
 ## 0.1.2（2026-10-28）
 
 - 更新 omp-magpie 新建 provider 的 OpenAI 模型兼容声明，使 task 的 `strict: false` 可显式传递；已有 provider 配置仍由用户管理。

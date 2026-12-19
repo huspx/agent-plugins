@@ -21,6 +21,7 @@ export type SetupOptions =
 
 const usage = [
   '/magpie setup：选择已有 provider 并确认用量连接',
+  '/magpie refresh：交互选择当前连接的单个账号，向 Magpie 请求刷新配额',
   '/magpie setup --list：只列出本机候选与资格诊断，不访问网关',
   '/magpie setup --provider <id>：只预览连接',
   '/magpie setup --provider <id> --yes：核验并保存连接',

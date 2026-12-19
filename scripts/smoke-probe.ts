@@ -1,10 +1,15 @@
 import type { Api, Model, UsageProvider, UsageReport } from '@oh-my-pi/pi-ai';
 import { SqliteAuthCredentialStore } from '@oh-my-pi/pi-ai';
+import { generateImage } from '@oh-my-pi/pi-ai/images';
 import { normalizeAnthropicBaseUrl } from '@oh-my-pi/pi-ai/providers/anthropic';
+import { transcribeAudio } from '@oh-my-pi/pi-ai/transcription';
 import { defaultRankingStrategy } from '@oh-my-pi/pi-ai/usage/registry';
 import type { ExtensionAPI, ExtensionContext, ProviderConfig, ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
 import { z } from '@oh-my-pi/pi-coding-agent';
+import { resolveRoleChain } from '@oh-my-pi/pi-coding-agent/config/model-resolver';
+import { roleCandidatePool } from '@oh-my-pi/pi-coding-agent/config/model-roles';
 import { invalidateCommandConfig, resolveConfigValue } from '@oh-my-pi/pi-coding-agent/config/resolve-config-value';
+import { Settings } from '@oh-my-pi/pi-coding-agent/config/settings';
 import { getPluginSettings, PluginManager } from '@oh-my-pi/pi-coding-agent/extensibility/plugins';
 import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
@@ -25,7 +30,7 @@ interface Task {
 }
 interface State {
   held: number;
-  heldRequests: { path: string; credential: string }[];
+  heldRequests: { path: string; query: string; credential: string }[];
   aborted: number;
   generationPosts: number;
   requests: {
@@ -334,11 +339,14 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
                 api: 'openai-completions',
                 baseUrl: endpoint,
                 apiKey: 'OMP_SMOKE_KEY_A',
-                models: [{ ...modelDefaults, id: 'a', api: first }, {
-                  ...modelDefaults,
-                  id: 'b',
-                  api: first === 'anthropic-messages' ? 'openai-completions' : 'anthropic-messages',
-                }],
+                models: [
+                  { ...modelDefaults, id: 'a', api: first },
+                  {
+                    ...modelDefaults,
+                    id: 'b',
+                    api: first === 'anthropic-messages' ? 'openai-completions' : 'anthropic-messages',
+                  },
+                ],
               });
               const before = (await state()).requests.length;
               check(
@@ -615,10 +623,10 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
       await auth.credentials.set('smoke-stored', { type: 'api_key', key: keyA });
       await eventually('single stored matching A recovers attachment', () => !!auth.usage.providerFor('smoke-stored'));
       check('matching stored A collects real budget', tokenBudget(await reports('smoke-stored'), 111));
-      await auth.credentials.set('smoke-stored', [{ type: 'api_key', key: 'OMP_SMOKE_KEY_A' }, {
-        type: 'api_key',
-        key: keyA,
-      }]);
+      await auth.credentials.set('smoke-stored', [
+        { type: 'api_key', key: 'OMP_SMOKE_KEY_A' },
+        { type: 'api_key', key: keyA },
+      ]);
       await eventually(
         'multiple same-value credential references attach',
         () => !!auth.usage.providerFor('smoke-stored'),
@@ -667,11 +675,11 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
     }
     case 'models': {
       await registry.refreshDiscoverableProviders(['smoke-created'], 'online');
-      const expected = [['smoke-anthropic', 'anthropic-messages', `${root}/created/v1`], [
-        'smoke-responses',
-        'openai-responses',
-        `${root}/created/v1`,
-      ], ['smoke-completions', 'openai-completions', `${root}/created/v1`]];
+      const expected = [
+        ['smoke-anthropic', 'anthropic-messages', `${root}/created/v1`],
+        ['smoke-responses', 'openai-responses', `${root}/created/v1`],
+        ['smoke-completions', 'openai-completions', `${root}/created/v1`],
+      ];
       for (const [id, api, baseUrl] of expected) {
         const value = model('smoke-created', id);
         check(`final registry ${api} uses exact protocol URL`, value.api === api && value.baseUrl === baseUrl);
@@ -682,6 +690,50 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
           );
         }
       }
+      const responses = model('smoke-created', 'smoke-responses');
+      check('extended window is selected after discovery', responses.contextWindow === 32768);
+      check(
+        'V2 opt-in survives dynamic registration without V1',
+        responses.remoteCompaction?.v2StreamingEnabled === true && !responses.remoteCompaction.enabled,
+      );
+      check('WebSocket preference survives discovery', responses.preferWebsockets === true);
+      const image = model('smoke-created', 'office/codex/gpt-image-2');
+      // 走宿主听写使用的候选池和角色链，仅在内存中指定角色，不打开麦克风。
+      const settings = Settings.isolated({ modelRoles: { dictation: 'smoke-created/office/codex/codex-transcribe' } });
+      const pool = roleCandidatePool('dictation', settings, registry);
+      const audio = resolveRoleChain('dictation', settings, pool)[0]?.model;
+      assert.ok(audio && audio.provider === 'smoke-created' && audio.id === 'office/codex/codex-transcribe');
+      check(
+        'image and STT models keep their own API and gateway prefix',
+        image.kind === 'image' && image.api === 'openai-images'
+          && audio.kind === 'stt' && audio.api === 'openai-transcriptions'
+          && [image, audio].every(item => item.baseUrl === `${root}/created/v1`),
+      );
+      const prompt = 'local fixture';
+      const generated = await generateImage(
+        image,
+        { prompt, count: 2 },
+        { apiKey: (await registry.getApiKey(image))! },
+      );
+      const edited = await generateImage(
+        image,
+        { prompt, count: 3, inputImages: [generated.images[0]!] },
+        { apiKey: (await registry.getApiKey(image))! },
+      );
+      check(
+        'native generation and JSON reference edits use distinct routes and counts',
+        generated.images.length === 2 && edited.images.length === 3,
+      );
+      const transcript = await transcribeAudio(
+        audio,
+        { audio: new TextEncoder().encode('synthetic audio'), mimeType: 'audio/wav', responseFormat: 'json' },
+        { apiKey: (await registry.getApiKey(audio))! },
+      );
+      check('native STT uses the registered model and multipart request', transcript.text === 'fixture transcription');
+      check(
+        'remote subscription source is visible through the created route',
+        (await reports('smoke-created')).some(report => report.notes?.includes('Source: remote subscription visible')),
+      );
       check(
         'model discovery sends compatibility price header',
         (await state()).requests.some(request => request.path === '/created/v1/models' && request.priceHeader),
@@ -1028,9 +1080,10 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
               await value.reconcile(facade);
               check(
                 `${kind} reference changes effective identity without another login`,
-                auth.credentials.generation === generation && auth.credentials.list(id).some(row =>
-                  row.credential.type === 'api_key' && row.credential.key === reference
-                )
+                auth.credentials.generation === generation
+                  && auth.credentials.list(id).some(row =>
+                    row.credential.type === 'api_key' && row.credential.key === reference
+                  )
                   && await registry.getApiKey(model(id, 'smoke-completions')) === keyB
                   && tokenBudget(await reports(id), 222),
               );
@@ -1153,9 +1206,8 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
         );
         check(
           'snapshot recovery sends management traffic only to current root B',
-          traffic.length > 0 && traffic.every(request =>
-            request.path.startsWith('/header-snapshot-b/') && request.credential === 'B'
-          )
+          traffic.length > 0
+            && traffic.every(request => request.path.startsWith('/header-snapshot-b/') && request.credential === 'B')
             && traffic.some(request => request.path === '/header-snapshot-b/v1/magpie/limit'),
         );
       } finally {
@@ -1586,6 +1638,20 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
       });
       await value.configure(ctx, await createConfig(id, '/dynamic-isolation'));
       assert.ok(dynamic, 'production registration supplies the real dynamic callback');
+      // 先只改变宿主凭据，不启动新回调。仅比较最近两次回调的身份会漏掉这次轮换。
+      await control('hold-models?prefix=/dynamic-isolation&key=A');
+      const rotated = dynamic(keyA).then(() => false, () => true);
+      await eventually(
+        'media discovery is pending before credential rotation',
+        async () =>
+          (await state()).heldRequests.some(row =>
+            row.path === '/dynamic-isolation/v1/models' && row.query === '?kind=image'
+          ),
+      );
+      auth.keys.setRuntime(id, keyB);
+      await control('release');
+      check('credential rotation alone rejects the old chat and media catalog', await rotated);
+      auth.keys.removeRuntime(id);
       // 两个 key 都返回缺价目录；B 不能继承 A 的保留价卡，迟到的 A 也不能覆盖 B 的身份。
       await control('catalog?prefix=/dynamic-isolation&key=A&prices=missing');
       await control('catalog?prefix=/dynamic-isolation&key=B&prices=missing');
@@ -1595,6 +1661,7 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
         'dynamic A missing-price catalog is actually held',
         async () => heldAt(await state(), '/dynamic-isolation/v1/models'),
       );
+      auth.keys.setRuntime(id, keyB);
       const fresh = await dynamic(keyB);
       const freshModel = fresh.find(row => row.id === 'smoke-completions');
       check(
@@ -1604,7 +1671,6 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
       );
       await control('release');
       check('stale concurrent A callback cannot publish into B identity', (await stale).error !== undefined);
-      auth.keys.setRuntime(id, keyB);
       // 只检查本次原生刷新新增的请求，避免被前面直接调用 callback 的历史记录提前满足。
       const beforeRefresh = (await state()).requests.length;
       await registry.refreshDiscoverableProviders([id], 'online');
@@ -1644,9 +1710,11 @@ async function run(task: Task, pi: ExtensionAPI): Promise<void> {
           });
         } else if (reason === 'stored conflict') {
           await auth.credentials.set('smoke-generation', { type: 'api_key', key: keyB });
-        } else {await auth.replaceStore(
+        } else {
+          await auth.replaceStore(
             await SqliteAuthCredentialStore.open(join(process.env.PI_CODING_AGENT_DIR!, 'replacement.db')),
-          );}
+          );
+        }
         check(`${reason} synchronously revokes adapter`, !auth.usage.providerFor('smoke-generation'));
         await eventually(`${reason} aborts both target requests`, async () => {
           const snapshot = await state();
