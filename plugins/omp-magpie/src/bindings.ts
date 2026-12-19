@@ -162,6 +162,15 @@ export class BindingOwner {
     await this.state.reconcileAll();
   }
 
+  /** 手动刷新只允许当前会话已获准的绑定，不因执行命令创建 provider 或借用其他 owner 的租约。 */
+  async refreshBinding(providerId: string): Promise<UsageBinding> {
+    const binding = await this.state?.refreshBinding(this, providerId);
+    if (!binding || binding.signal.aborted || binding.diagnostic) {
+      throw new Error('omp-magpie: 当前模型没有已核验的 Magpie 用量连接');
+    }
+    return binding;
+  }
+
   /** 返回当前共享 slot 的同步附加资格；只供配置预览，不替代确认后的异步身份核验。 */
   attachmentIssue(providerId: string): string | undefined {
     return this.state ? this.state.eligibilityIssue(providerId) : '会话尚未初始化';
@@ -227,6 +236,17 @@ class StoreState {
       return sanitizeDiagnostic(error instanceof Error ? error.message : String(error));
     }
     return undefined;
+  }
+
+  async refreshBinding(owner: BindingOwner, providerId: string): Promise<Binding | undefined> {
+    const slot = this.slots.get(providerId);
+    if (!slot?.binding || !owner.claims.has(providerId)) return undefined;
+    await this.request(slot);
+    const binding = slot.binding;
+    if (this.auth.usage.providerFor(providerId) !== slot.adapter) return undefined;
+    return binding?.leases.some(lease => lease.owner === owner && owner.claims.get(providerId) === lease.claim)
+      ? binding
+      : undefined;
   }
 
   inspect(owner: BindingOwner, connection: ConnectionConfig): Promise<Candidate> {
@@ -491,6 +511,7 @@ class StoreState {
       providerId: claim.connection.providerId,
       root,
       apiKey,
+      remoteCompactionV2: claim.connection.remoteCompactionV2,
       signal,
       notify: message => owner.warn(message),
       oauth: owner.host.login?.(slot.providerId),
@@ -606,6 +627,10 @@ class StoreState {
     slot.adapter ??= createUsageProvider({
       providerId: slot.providerId,
       current: () => slot.binding,
+      // 报告按绑定共享，按可见路由取证，不把任一会话当前选中的模型当作其他会话的选择。
+      modelIds: () =>
+        slot.binding?.leases[0]?.owner.ctx?.modelRegistry.getProviderModels(slot.providerId).map(model => model.id)
+          ?? [],
       check: async (params: UsageFetchParams) => {
         await this.request(slot);
         const binding = slot.binding;

@@ -1,7 +1,7 @@
-import { getOAuthProvider, getOAuthProviders, registerOAuthProvider, unregisterOAuthProvider } from '@oh-my-pi/pi-ai';
 import type { AuthStorage, OAuthLoginCallbacks, OAuthProviderInterface } from '@oh-my-pi/pi-ai';
-import { discoverAuthStorage, ModelRegistry } from '@oh-my-pi/pi-coding-agent';
+import { getOAuthProvider, getOAuthProviders, registerOAuthProvider, unregisterOAuthProvider } from '@oh-my-pi/pi-ai';
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from '@oh-my-pi/pi-coding-agent';
+import { discoverAuthStorage, ModelRegistry } from '@oh-my-pi/pi-coding-agent';
 import { getPluginSettings, PluginManager } from '@oh-my-pi/pi-coding-agent/extensibility/plugins';
 import { getProjectDir } from '@oh-my-pi/pi-utils';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,6 +10,7 @@ import { type ConnectionConfig, parseConfig, type PluginConfig, upsertConnection
 import { identifyGateway, normalizeGatewayRoot, sanitizeDiagnostic } from './gateway.ts';
 import { withLoginPrompts } from './prompts.ts';
 import { hasGatewayLogin, prepareGatewayProvider, readProviderRoot, registerGatewayProvider } from './provider.ts';
+import { runRefresh } from './refresh.ts';
 import { runSetup } from './setup.ts';
 
 const PLUGIN_NAME = 'omp-magpie';
@@ -99,6 +100,10 @@ export class MagpieOnboarding {
         throw new DOMException('omp-magpie: 会话或连接已变化，取消旧配置', 'AbortError');
       }
     };
+    if (args.trim() === 'refresh') {
+      await runRefresh(ctx, this.owner, check);
+      return;
+    }
     await runSetup(args, ctx, {
       signal,
       load: cwd => this.load(cwd),
@@ -279,7 +284,7 @@ export class MagpieOnboarding {
           throw new DOMException('omp-magpie: 登录已取消，未保存连接', 'AbortError');
         }
         check(signal);
-        const connection: ConnectionConfig = { providerId, baseUrl, createProvider: true };
+        const connection: ConnectionConfig = { ...previous, providerId, baseUrl, createProvider: true };
         // 确认后才识别并预取；成功前不写连接，原生认证存储在返回引用后提交。
         await identifyGateway(root, { apiKey: actualKey }, signal);
         check(signal);
@@ -292,6 +297,7 @@ export class MagpieOnboarding {
           apiKey: actualKey,
           signal,
           oauth,
+          remoteCompactionV2: connection.remoteCompactionV2,
           notify: message => callbacks.onProgress?.(safeDiagnostic(message, actualKey, originalReference)),
         });
         check(signal);

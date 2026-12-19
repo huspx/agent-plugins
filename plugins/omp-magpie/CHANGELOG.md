@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.1.3（2026-12-19）
+
+### 用量与账号
+
+- 新增 `/magpie refresh`，可交互选择单个账号并请求网关刷新配额。无法唯一定位的账号会被排除。提交前切换 provider 或绑定失效时会取消操作。网关接受刷新后，插件单独核对所选账号的读数，并区分延迟读取与重读失败。
+- `/usage` 展示当前 provider 可见的本地账号和远程订阅，两种来源可同时显示。证据不足时仅提示可见路由或来源未知。面板 Refresh 继续只读，不触发供应商刷新。
+
+### 插件新建的 provider
+
+- 网关提供有效的扩展上下文上限时，可用 OMP 的 `extendedContext` 切换窗口。
+- 支持发现图片和语音转录模型。可用原生图片工具生成或编辑图片，通过 `modelRoles.dictation` 选择听写模型。图片和转录目录分别读取，一类不可用时仍可使用其他模型。
+- OpenAI Responses 请求支持 `x-session-affinity` 会话关联。WebSocket 由宿主的 `providers.openaiResponsesWebsockets` 控制，V2 远程压缩由创建项的 `remoteCompactionV2` 控制。两项默认关闭，可独立启用。
+- 动态发现期间更换网关地址或凭据时，丢弃旧请求返回的模型和价卡。已有 provider 只附加用量功能，保留原有模型、角色和认证配置。
+
+### 兼容与更新
+
+- 开发 SDK 和 standalone 验收版本升级至 OMP 19.8.2，最低加载版本仍为 18.4.4。安装或更新后需完整重启 OMP，`/reload` 不会重新加载插件代码。
+
 ## 0.1.2（2026-10-28）
 
 - 新建 provider 为 OpenAI Responses 和 Completions 模型逐模型声明 strict 字段支持，使 task 的 `strict: false` 可显式传递；已有 provider 仍只附加 usage，不修改模型配置。

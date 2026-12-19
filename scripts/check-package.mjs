@@ -4,8 +4,8 @@ import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as ts from 'typescript/unstable/ast';
-import { API } from 'typescript/unstable/sync';
+import * as ts from 'typescript/ast';
+import { API } from 'typescript/sync';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const root = path.join(repo, 'plugins/omp-magpie');
@@ -81,9 +81,10 @@ const allowedHost = new Set([
 ]);
 const relativeTargets = new Set();
 const api = new API({ cwd: repo });
-const snapshot = api.updateSnapshot({ openProjects: [path.join(repo, 'tsconfig.json')] });
+const configFile = path.join(repo, 'tsconfig.json');
+const snapshot = api.createSnapshot({ openProjects: [configFile] });
 try {
-  const program = snapshot.getProject(path.join(repo, 'tsconfig.json')).program;
+  const program = snapshot.getConfiguredProject(configFile).program;
   for (const file of files.filter((name) => /\.[cm]?[jt]sx?$/.test(name))) {
     const source = program.getSourceFile(path.join(root, file));
     assert(source, `源码未被 TypeScript 项目覆盖: ${file}`);

@@ -5,6 +5,7 @@ import type { ProviderModelConfig } from '@oh-my-pi/pi-coding-agent';
 export type MagpieProviderModelConfig = ProviderModelConfig & {
   baseUrl?: string;
   cost: Model<Api>['cost'];
+  remoteCompaction?: Model<Api>['remoteCompaction'];
 };
 
 /** 诊断仅描述本次映射；调用方须自行决定空 models 是否允许发布。 */
@@ -132,7 +133,12 @@ function mapCost(row: Record<string, unknown>, retained: Cost | undefined, note:
  * retainedCosts 必须由调用者按当前网关 root、provider 和实际 key 身份隔离，再按模型 ID 取价；本方法不维护缓存。
  * 无效目录返回空 models 与诊断；输出价格不保证在宿主动态构造后原样保留。
  */
-export function mapCatalog(payload: unknown, root: string, retainedCosts: ReadonlyMap<string, Cost>): CatalogResult {
+export function mapCatalog(
+  payload: unknown,
+  root: string,
+  retainedCosts: ReadonlyMap<string, Cost>,
+  remoteCompactionV2 = false,
+): CatalogResult {
   const result: CatalogResult = { models: [], diagnostics: [] };
   const envelope = record(payload);
   if (envelope?.object !== 'list' || !Array.isArray(envelope.data)) {
@@ -156,6 +162,7 @@ export function mapCatalog(payload: unknown, root: string, retainedCosts: Readon
     const contextWindow = positiveInteger(row.context_window)
       ?? positiveInteger(row.context_length) ?? positiveInteger(row.max_input_tokens);
     const maxTokens = positiveInteger(row.max_output_tokens);
+    const maxContextWindow = positiveInteger(row.max_context_window);
     if (contextWindow === undefined || maxTokens === undefined) {
       note(
         `跳过模型，缺少有效 ${
@@ -189,9 +196,10 @@ export function mapCatalog(payload: unknown, root: string, retainedCosts: Readon
       : [];
     const supported = efforts.filter(effort => levels.includes(effort))
       .map(effort => effort as NonNullable<Model<Api>['thinking']>['efforts'][number]);
-    const name = [row.magpie_label, row.display_name].find((label): label is string =>
-      typeof label === 'string' && label.trim() !== ''
-    ) ?? id;
+    const name =
+      [row.magpie_label, row.display_name].find((label): label is string =>
+        typeof label === 'string' && label.trim() !== ''
+      ) ?? id;
     result.models.push({
       // OMP 的 Anthropic transport 自行去掉末尾 /v1；统一版本化 endpoint 可保留本身以 /v1 结尾的代理 prefix。
       id,
@@ -199,15 +207,64 @@ export function mapCatalog(payload: unknown, root: string, retainedCosts: Readon
       api,
       baseUrl: `${root}/v1`,
       // 自定义网关的保守检测会省略 strict；显式声明支持，才能保留 task 的 strict:false，避免部分 backend 补齐可选参数。
-      ...(api === 'openai-responses' || api === 'openai-completions' ? { compat: { supportsStrictMode: true } } : {}),
+      ...(api === 'openai-responses'
+        ? {
+          compat: { supportsStrictMode: true, promptCacheSessionHeader: 'x-session-affinity' },
+          preferWebsockets: true,
+          ...(remoteCompactionV2 ? { remoteCompaction: { v2StreamingEnabled: true } } : {}),
+        }
+        : api === 'openai-completions'
+        ? { compat: { supportsStrictMode: true } }
+        : {}),
       reasoning: row.reasoning === true,
       ...(api !== 'anthropic-messages' && supported.length > 0
         ? { thinking: { mode: 'effort' as const, efforts: supported } }
         : {}),
       input,
       contextWindow,
+      ...(maxContextWindow !== undefined && maxContextWindow > contextWindow ? { maxContextWindow } : {}),
       maxTokens,
       cost: mapCost(row, retainedCosts.get(id), note),
+    });
+  }
+  return result;
+}
+
+/** 媒体目录独立于聊天目录；只接受对应 kind 的完整模型 ID。 */
+export function mapMediaCatalog(payload: unknown, root: string, kind: 'image' | 'transcription'): CatalogResult {
+  const result: CatalogResult = { models: [], diagnostics: [] };
+  const envelope = record(payload);
+  if (envelope?.object !== 'list' || !Array.isArray(envelope.data)) {
+    result.diagnostics.push(`omp-magpie: ${kind} 模型目录无效`);
+    return result;
+  }
+  for (const value of envelope.data) {
+    const row = record(value);
+    if (!row || row.object !== 'model' || row.kind !== kind) continue;
+    if (typeof row.id !== 'string' || !row.id || /[\s\u0000-\u001f\u007f-\u009f]|^\/|\/\/|\/$/u.test(row.id)) {
+      result.diagnostics.push(`omp-magpie: 跳过缺少有效 id 的 ${kind} 模型`);
+      continue;
+    }
+    const id = row.id;
+    const name =
+      [row.magpie_label, row.display_name].find((label): label is string =>
+        typeof label === 'string' && label.trim() !== ''
+      ) ?? id;
+    // OMP 19.8.2 的动态目录接受正数或 null，0 会整行丢弃，undefined 会借用聊天默认值。
+    // 扩展声明比运行时 Model 更窄，只在交给 ProviderModelConfig 时收窄这两个字段。
+    const limits: Pick<Model<Api>, 'contextWindow' | 'maxTokens'> = {
+      contextWindow: positiveInteger(row.context_window) ?? null,
+      maxTokens: positiveInteger(row.max_output_tokens) ?? null,
+    };
+    result.models.push({
+      id,
+      name,
+      kind: kind === 'image' ? 'image' : 'stt',
+      api: kind === 'image' ? 'openai-images' : 'openai-transcriptions',
+      baseUrl: `${root}/v1`,
+      input: kind === 'image' ? ['text', 'image'] : ['audio'],
+      ...limits as Pick<ProviderModelConfig, 'contextWindow' | 'maxTokens'>,
+      cost: mapCost(row, undefined, message => result.diagnostics.push(`omp-magpie: 模型 ${id}：${message}`)),
     });
   }
   return result;

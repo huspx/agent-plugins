@@ -58,7 +58,7 @@ export function normalizeGatewayRoot(input: string, preserveBetaPrefix = false):
   return `${url.origin}${path.replace(preserveBetaPrefix ? /\/v1$/ : /\/(?:v1|v1beta)$/, '')}`;
 }
 
-/** 使用单一 Bearer 发起管理 GET，禁止重定向；timeout 为毫秒，与调用方取消信号合并，失败统一转为 GatewayError。 */
+/** 管理请求共用单一 Bearer、禁用重定向、超时和取消。查询参数独立编码，避免账号出现在错误消息中。 */
 async function requestJson(
   root: string,
   path: string,
@@ -66,18 +66,24 @@ async function requestJson(
   timeout: number,
   signal?: AbortSignal,
   fetchImpl: FetchImpl = globalThis.fetch,
-  prices = false,
+  options: { prices?: boolean; query?: Record<string, string>; method?: 'POST' } = {},
 ): Promise<unknown> {
   // root 已由连接层规范化；再推导一次会吃掉以 /v1 结尾的合法代理 prefix。
-  const endpoint = `${gatewayUrl(root).href.replace(/\/+$/, '')}${path}`;
+  const query = options.query ? `?${new URLSearchParams(options.query)}` : '';
+  const endpoint = `${gatewayUrl(root).href.replace(/\/+$/, '')}${path}${query}`;
   const timeoutSignal = AbortSignal.timeout(timeout);
   const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': 'omp-magpie' };
   if (auth.apiKey) headers.Authorization = `Bearer ${auth.apiKey}`;
-  if (prices) headers['X-Magpie-Prices'] = '1';
+  if (options.prices) headers['X-Magpie-Prices'] = '1';
   try {
     combined.throwIfAborted();
-    const response = await fetchImpl(endpoint, { method: 'GET', headers, redirect: 'error', signal: combined });
+    const response = await fetchImpl(endpoint, {
+      method: options.method ?? 'GET',
+      headers,
+      redirect: 'error',
+      signal: combined,
+    });
     if (!response.ok) {
       // 分类供上层分别展示账号权限与 key 预算；只提取安全错误码，不输出服务端原始响应。
       const kind = response.status === 401
@@ -182,6 +188,39 @@ export function fetchModels(
   auth: GatewayAuth,
   signal?: AbortSignal,
   fetchImpl?: FetchImpl,
+  kind?: 'image' | 'transcription',
 ): Promise<unknown> {
-  return requestJson(root, '/v1/models', auth, 8_000, signal, fetchImpl, true);
+  return requestJson(root, '/v1/models', auth, 8_000, signal, fetchImpl, {
+    prices: true,
+    query: kind ? { kind } : undefined,
+  });
+}
+
+/** 按当前网关可见范围读取账号与模型。直接过滤 codex 会漏掉远端连接。 */
+export function fetchAccounts(
+  root: string,
+  auth: GatewayAuth,
+  signal?: AbortSignal,
+  fetchImpl?: FetchImpl,
+): Promise<unknown> {
+  return requestJson(root, '/v1/magpie/accounts', auth, 8_000, signal, fetchImpl, { query: { models: '1' } });
+}
+
+/** provider 是卡片的完整上游路由，不能替换为 OMP alias。禁止缺参降级为批量刷新。 */
+export function refreshQuota(
+  root: string,
+  auth: GatewayAuth,
+  target: { provider: string; user: string },
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const { provider, user } = target;
+  if (
+    !provider.trim() || !user.trim() || (auth.apiKey && (provider.includes(auth.apiKey) || user.includes(auth.apiKey)))
+  ) {
+    throw new GatewayError('protocol', '无效的单账号刷新目标');
+  }
+  return requestJson(root, '/v1/magpie/quotas/refresh', auth, 8_000, signal, undefined, {
+    method: 'POST',
+    query: { provider, user },
+  });
 }

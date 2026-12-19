@@ -6,6 +6,7 @@ export interface ConnectionConfig {
   providerId: string;
   baseUrl?: string;
   createProvider: boolean;
+  remoteCompactionV2?: boolean;
 }
 
 export interface PluginConfig {
@@ -56,7 +57,7 @@ export function parseConfig(raw: Record<string, unknown>): PluginConfig {
     autoAttach: settings.autoAttach !== false,
     connections: connections.map((rawConnection: unknown) => {
       const value = record(rawConnection, 'connection');
-      fields(value, ['providerId', 'baseUrl', 'createProvider'], 'connection');
+      fields(value, ['providerId', 'baseUrl', 'createProvider', 'remoteCompactionV2'], 'connection');
       const providerId = nonemptyString(value.providerId, 'providerId');
       if (/[\s/\\]/u.test(providerId)) invalid('providerId 不得包含 slash 或空白');
       if (ids.has(providerId)) invalid('providerId 重复');
@@ -65,6 +66,12 @@ export function parseConfig(raw: Record<string, unknown>): PluginConfig {
         invalid('createProvider 必须是 boolean');
       }
       const result: ConnectionConfig = { providerId, createProvider: value.createProvider === true };
+      if ('remoteCompactionV2' in value) {
+        if (!result.createProvider || typeof value.remoteCompactionV2 !== 'boolean') {
+          invalid('remoteCompactionV2 仅允许在创建连接中设置为 boolean');
+        }
+        result.remoteCompactionV2 = value.remoteCompactionV2;
+      }
       if ('baseUrl' in value) result.baseUrl = nonemptyString(value.baseUrl, 'baseUrl');
       // 创建声明提供启动地址；普通附加只引用 ID，避免与宿主当前配置形成双源。
       if (result.createProvider && (!/^[a-z][a-z0-9-]*$/.test(providerId) || !result.baseUrl)) {

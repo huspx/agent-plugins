@@ -1,10 +1,10 @@
 # omp-magpie
 
-在 OMP 的原生 `/usage` 面板中查看 [Magpie](https://github.com/yetone/magpie) 的账号窗口、余额、自然重置时间、当前 gateway key 的 token 和金额预算，以及按账号归属的重置券库存。支持本机网关、远程网关和代理路径前缀；可附加已有 provider，也可显式创建 provider 并读取 Magpie 聊天模型及价卡。
+在 OMP 的原生 `/usage` 面板中查看 [Magpie](https://github.com/yetone/magpie) 的账号窗口、余额、自然重置时间、当前 gateway key 的 token 和金额预算，以及重置券库存和订阅来源。支持本机网关、远程网关和代理路径前缀。可附加已有 provider，也可显式创建 provider，发现聊天、图片和听写模型。
 
 ## 使用条件
 
-- **OMP >=18.4.4 的稳定版本**。运行验收仅使用 **18.12.6**；允许其他版本加载不等于已验证其兼容性。
+- **OMP >=18.4.4 的稳定版本**。运行验收仅使用 **19.8.2**；允许其他版本加载不等于已验证其兼容性。
 - Magpie 已运行，且网关地址可访问。
 - OMP 使用 gateway API key 或本机无鉴权方式连接 Magpie。请使用独立 provider；带 OAuth、原生 ranking 或其他用量插件的 provider 不符合附加条件。
 
@@ -29,6 +29,18 @@ Tern 的 TSP 协商成功时，使用原生 Overview/Details；在 Details 查�
 
 插件生成的面板标签、周期和诊断使用英文，与 OMP 原生界面一致；账号名、窗口名及服务端说明保持原文。
 
+
+### 手动刷新单个账号
+
+在交互会话中选择已连接的模型，输入 `/magpie refresh`，再选中要刷新的账号。列表只显示上游路由、序号和掩码。同一路由下账号名仅大小写不同或多个席位共用账号时，无法唯一定位的目标会被排除。取消、切换 provider 或绑定变化时不会提交刷新。非交互模式不支持此操作。
+
+刷新会将所选卡片的原始 `provider` 和 `user` 作为查询参数发送给当前 Gateway 的 `POST /v1/magpie/quotas/refresh`。级联由该网关转发。代理访问日志可能记录账号参数。网关接受请求后，插件让 OMP 失效对应 provider 的用量缓存并重读。只有读到所选账号的有效额度或余额才提示已重读。延迟读取和重读失败会分别提示，可稍后查看 `/usage`。供应商可能限频，读数不一定立即变化。单独打开 `/usage` 或使用面板 Refresh 不会触发该 POST。
+
+### 如何理解订阅来源
+
+同一 provider 和凭据下的会话共享可见来源。本地账号和远程订阅可以同时显示，切换模型不会将备注限定为当前模型的来源。
+
+插件读取 `/v1/magpie/accounts?models=1`，与同一连接的可见模型和额度卡交叉判断。用量备注中的 `local account visible` 表示可见本地账号，`remote subscription visible` 表示可见远程订阅，`route only` 表示仅有 Codex 路由证据，`unknown` 表示无法判断。多个账号可能共用相同路由，备注不代表 OAuth 仍有效或本次请求命中了特定账号。账号列表不可读时仍分别展示可用的额度和预算。
 
 ## 原生登录与创建 provider
 
@@ -116,6 +128,7 @@ omp login magpie-remote
 | `providerId` | 必填，OMP provider ID |
 | `createProvider` | 默认 `false`；允许创建缺失 provider，不覆盖已有 provider |
 | `baseUrl` | 仅显式创建时提供，作为缺失 provider 的创建地址 |
+| `remoteCompactionV2` | 可选布尔值，默认 `false`，仅 `createProvider: true` 的创建项可填写。创建时为 Responses 模型启用 V2 远程压缩 |
 
 创建地址接受 HTTP/HTTPS URL，不得含 query、fragment 或用户名密码；保留代理路径前缀。普通附加仅需 `providerId`，地址及认证在 OMP 中配置。
 
@@ -133,17 +146,29 @@ omp plugin config set omp-magpie autoAttach false
 
 新建 provider 从 Magpie 读取聊天模型、模态、reasoning、必要 token 上限与价卡，支持 Anthropic Messages、OpenAI Responses、OpenAI Completions 三种协议。已有 provider 的模型定义仍由 OMP 管理。
 
+动态目录读取期间若网关地址或有效 key 发生变化，插件会丢弃旧请求返回的聊天模型、媒体模型和价卡。OMP 刷新失败时仍可能显示宿主缓存的模型。
+
 插件新建的 provider 为 OpenAI Responses 和 OpenAI Completions 模型逐模型声明 `compat.supportsStrictMode: true`，让工具声明的 strict 值可以传给路由，例如 task 的 `strict: false`；其他工具仍可能发送 `true`。插件不设置 `toolStrictMode`，Anthropic Messages 模型不添加此 OpenAI compat 字段。已有 provider 只附加用量，不会改写其模型配置。
+
+### 插件创建的模型能力
+
+以下说明适用于 OMP 19.8.2。已有 provider 仍由 OMP 管理，即使在连接中声明 `createProvider: true`，也不会被插件重注册或改写。插件不会自动选择模型、修改 `models.yml` 或接管角色。
+
+- 网关公布的 `max_context_window` 是大于标准窗口的安全整数时，可使用 OMP 的 `extendedContext` 切换窗口。实际窗口以 OMP 为准。加速等级沿用 `tier.openai`，自定义 provider 的 `ultrafast` 可能实际按 `priority` 发送。
+- OpenAI Responses 请求使用宿主会话标识发送 `x-session-affinity`。模型声明 WebSocket 偏好，实际使用还需 OMP 的 `providers.openaiResponsesWebsockets` 开关，默认关闭。握手遇到 426 可回退 SSE，400 会报错。代理不支持 Upgrade 时保持关闭。
+- 需要远程压缩时，在对应创建项中设置 `"remoteCompactionV2": true` 后完整重启。OMP 触发压缩时会通过 `/v1/responses` 向网关发送压缩上下文。插件只开启 V2，不主动开启 V1，也不改变阈值。仅启用 V2 的自定义 provider 在 HTTP 400 时可回退到普通模型摘要，其他错误遵循宿主行为。
+- 图片与转录目录分别使用 `kind=image` 和 `kind=transcription`。用原生图片工具选择图片模型，有参考图时走 `/v1/images/edits`，无参考图时走 `/v1/images/generations`。听写使用 `modelRoles.dictation`，例如 `magpie/pi/codex/codex-transcribe`，其中首段为 OMP provider ID，后面保留网关完整模型 ID。实际名称按你的目录选择。录音会由 OMP 发往所选网关的 `/v1/audio/transcriptions`。
+- 搜索沿用 OMP 的 `modelRoles.web` 和模型资格检查。网关的搜索能力取决于实际路由，HTTP 成功不保证能返回来源，插件不强制注册搜索后端。
 
 ## 配置更新与重载
 
 `/magpie setup` 确认保存后立即应用当前会话。通过 `omp plugin config set` 在外部修改的插件设置，在会话启动或切换时重新读取；需要立即应用时可重新启动 OMP。
 
-在已验证的 OMP 18.12.6 中，`/reload-plugins` 重新发现 skills、文件命令和 agents，并重新连接 MCP；它不会重新导入本插件的 TypeScript 代码，也不会触发本插件重读设置。首次安装、版本更新、停用或卸载后，重新启动 OMP 进程使变更完整生效。
+OMP 19.8.2 的 `/reload` 会刷新上下文、skills、文件命令、agents 和 MCP，但不会重新导入本插件的 TypeScript 代码或触发插件重读设置。首次安装、版本更新、停用或卸载后，重新启动 OMP 进程使变更完整生效。
 
 ## 用量与估价边界
 
-- 账号配额和当前 key 预算独立查询；一个接口失败时保留另一个接口的有效结果。无鉴权连接仅读取账号配额；不采集 Magpie 日志消费摘要或请求账本。
+- 账号配额、账号来源和当前 key 预算独立查询。无鉴权连接跳过 key 预算。插件不采集 Magpie 日志消费摘要或请求账本。
 - 文本窗口保留原文说明，不生成虚假进度；未知额度、读取失败或空数据均有说明。“当前 key 未设置预算”仅描述 key 预算。
 - 有限额度主要显示剩余百分比，必要说明保留“已用量 / 上限”和单位；多周期预算的说明标明类型及周期。美元余额使用原生绝对数值展示。
 - 余额保留服务端币种，不把非美元余额换算成美元；不同账号、窗口和 pool 保持独立。面板保留核心用量与重置券库存，不展示套餐续费、最近服务、重置历史、holds 容量推算或原始调试字段。
@@ -172,7 +197,7 @@ omp plugin config set omp-magpie autoAttach false
 
 ### 创建后缺少模型
 
-插件仅接入聊天模型，目录必须提供必要上下文与输出上限；缺失或无效时会给出诊断。最终模型元数据由 OMP 构造。
+创建需要至少一个具备有效上下文和输出上限的聊天模型。图片、转录模型还取决于网关分类目录、访问权限和宿主支持，单个分类不可用不会阻止聊天模型注册。缺价不代表免费。最终模型元数据由 OMP 构造。
 
 ### 普通 task 提示 `sourceSession` 或 `model` 错误
 
@@ -191,7 +216,7 @@ providers:
 
 这些片段只展示需要合并的字段，保留现有 provider、模型列表、认证和其他配置；先检查已有逐模型设置，不要覆盖有意设置的 `false`。安装或更新插件、附加 usage、执行 `/magpie setup`，以及对已有 provider 设置 `createProvider:true`，都不会重建或修复已有模型配置。修改宿主配置后完整重启 OMP。新建 provider 的声明也不能保证所有 backend 都接受 strict；如果路由拒绝该字段，应先确认路由的兼容能力。
 
-配置字段与 strict 语义可查阅 [OMP 模型配置文档（18.12.6）](https://github.com/can1357/oh-my-pi/blob/v18.12.6/docs/models.md#compatibility-and-routing-fields) 和 [OMP 工具 schema 编码约束](https://github.com/can1357/oh-my-pi/blob/v18.12.6/packages/ai/src/utils/schema/CONSTRAINTS.md)。相关现象见 [OMP #16050](https://github.com/can1357/oh-my-pi/issues/16050)（普通 task 被空 seance 字段拒绝）及 [Magpie #3055](https://github.com/yetone/magpie/issues/3055)（Responses 路由的可选参数填充）。这些报告说明特定环境中的现象，不代表所有 Magpie backend 均有相同原因。
+配置字段与 strict 语义可查阅 [OMP 模型配置文档（19.8.2）](https://github.com/can1357/oh-my-pi/blob/v19.8.2/docs/models.md#compatibility-and-routing-fields) 和 [OMP 工具 schema 编码约束](https://github.com/can1357/oh-my-pi/blob/v19.8.2/packages/ai/src/utils/schema/CONSTRAINTS.md)。相关现象见 [OMP #16050](https://github.com/can1357/oh-my-pi/issues/16050)（普通 task 被空 seance 字段拒绝）及 [Magpie #3055](https://github.com/yetone/magpie/issues/3055)（Responses 路由的可选参数填充）。这些报告说明特定环境中的现象，不代表所有 Magpie backend 均有相同原因。
 
 ### 配置修改未立即反映
 

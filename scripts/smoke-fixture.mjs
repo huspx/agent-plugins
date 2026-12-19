@@ -23,7 +23,7 @@ function catalog() {
     object: 'list',
     data: [
       { ...base, id: 'smoke-anthropic', native_endpoints: ['/v1/messages'], pricing },
-      { ...base, id: 'smoke-responses', native_endpoints: ['/v1/responses'], pricing },
+      { ...base, id: 'smoke-responses', max_context_window: 32768, native_endpoints: ['/v1/responses'], pricing },
       { ...base, id: 'smoke-completions', pricing },
     ],
   };
@@ -79,6 +79,7 @@ export async function startFixture() {
           held: pending.filter(item => !item.res.destroyed).length,
           heldRequests: pending.filter(item => !item.res.destroyed).map(({ row }) => ({
             path: row.path,
+            query: row.query,
             credential: row.credential,
           })),
           aborted: requests.filter(row => row.aborted).length,
@@ -145,7 +146,8 @@ export async function startFixture() {
         path: url.pathname,
         query: url.search,
         credential,
-        generation: req.method === 'POST',
+        generation: req.method === 'POST' && !url.pathname.endsWith('/v1/magpie/quotas/refresh'),
+        affinity: !!req.headers['x-session-affinity'],
         marker: bearer === '__omp_magpie_usage_local__',
         priceHeader: req.headers['x-magpie-prices'] === '1',
         aborted: false,
@@ -162,6 +164,38 @@ export async function startFixture() {
         ) pending.push({ res, send, row });
         else send();
       };
+      if (req.method === 'POST' && url.pathname === '/local/v1/magpie/quotas/refresh') {
+        assert.equal(credential, 'none');
+        assert.equal(url.search, '?provider=office%2Fcodex&user=fixture-account');
+        json(res, { object: 'list', data: [{ provider: 'office/codex', user: 'fixture-account' }] });
+        return;
+      }
+      if (
+        req.method === 'POST' && generationAllowed && credential === 'A'
+        && url.pathname.startsWith('/created/v1/images/')
+      ) {
+        const body = await new Response(req).json();
+        assert.equal(body.model, 'office/codex/gpt-image-2');
+        const edit = url.pathname.endsWith('/edits');
+        assert.equal(body.n, edit ? 3 : 2);
+        if (edit) assert.match(body.images[0].image_url, /^data:image\/png;base64,/);
+        else assert.equal(url.pathname, '/created/v1/images/generations');
+        const b64_json =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGACZ9mCgAAAABJRU5ErkJggg==';
+        json(res, { data: Array.from({ length: body.n }, () => ({ b64_json })) });
+        return;
+      }
+      if (
+        req.method === 'POST' && generationAllowed && credential === 'A'
+        && url.pathname === '/created/v1/audio/transcriptions'
+      ) {
+        const form = await new Response(req, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+        assert.equal(form.get('model'), 'office/codex/codex-transcribe');
+        assert.equal(form.get('response_format'), 'json');
+        assert.equal(await form.get('file').text(), 'synthetic audio');
+        json(res, { text: 'fixture transcription' });
+        return;
+      }
       if (req.method === 'POST') {
         const chat = url.pathname === '/created/v1/chat/completions' || url.pathname === '/child/v1/chat/completions';
         const responses = url.pathname === '/created/v1/responses';
@@ -203,12 +237,14 @@ export async function startFixture() {
           args = { data: 'SMOKE_CHILD_RESULT_42' };
         } else if (!afterTask) {
           name = 'task';
-          args = { agent: 'task', task: 'Return the fixture result.', solutionSpace: 'One fixed result.' };
+          args = { agent: 'smoke-child', task: 'Return the fixture result.', solutionSpace: 'One fixed result.' };
           // 模拟部分兼容网关对省略 strict 的可选字段补空字符串；显式 false 才保留原参数。
           if (taskTool?.strict === undefined) Object.assign(args, { sourceSession: '', model: '' });
-        } else {content = JSON.stringify(last).includes('SMOKE_CHILD_RESULT_42')
+        } else {
+          content = JSON.stringify(last).includes('SMOKE_CHILD_RESULT_42')
             ? 'SMOKE_PARENT_RECEIVED_42'
-            : 'SMOKE_TASK_FAILED';}
+            : 'SMOKE_TASK_FAILED';
+        }
         // 多轮 task 与协议切换会重放历史；每次生成都使用唯一的 call/response ID。
         const generationId = ++generationSequence;
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
@@ -232,13 +268,15 @@ export async function startFixture() {
               output_index: 0,
               delta: JSON.stringify(args),
             });
-          } else {emit({
+          } else {
+            emit({
               type: 'response.output_text.delta',
               item_id: item.id,
               output_index: 0,
               content_index: 0,
               delta: content,
-            });}
+            });
+          }
           emit({
             type: 'response.output_item.done',
             output_index: 0,
@@ -297,7 +335,18 @@ export async function startFixture() {
       if (url.pathname.endsWith('/v1/models')) {
         const prefix = url.pathname.slice(0, -'/v1/models'.length);
         const missing = missingPrices.has(`${prefix}:${credential}`) || missingPrices.has(`${prefix}:*`);
-        const payload = catalog();
+        const kind = url.searchParams.get('kind');
+        const payload = kind
+          ? {
+            object: 'list',
+            data: [{
+              object: 'model',
+              kind,
+              id: kind === 'image' ? 'office/codex/gpt-image-2' : 'office/codex/codex-transcribe',
+              pricing: { prompt: '0', completion: '0' },
+            }],
+          }
+          : catalog();
         if (missing) { for (const model of payload.data) delete model.pricing; }
         // 在挂起前固定响应内容，让源或 key 切换后返回的仍是旧请求数据。
         const send = () => json(res, payload);
@@ -310,6 +359,16 @@ export async function startFixture() {
         const prefix = url.pathname.replace(/\/(?:v1|api\/hello)$/, '');
         if (identityFailures.has(prefix)) json(res, { error: 'fixture identity unavailable' }, 503);
         else json(res, { name: 'magpie', version: '0.1.1451' });
+        return;
+      }
+      if (url.pathname.endsWith('/v1/magpie/accounts')) {
+        assert.equal(url.search, '?models=1');
+        json(res, {
+          object: 'list',
+          data: [
+            { provider: 'office', on: true, kind: 'key', models: ['codex/gpt-image-2', 'codex/codex-transcribe'] },
+          ],
+        });
         return;
       }
       if (url.pathname.endsWith('/v1/magpie/quotas')) {

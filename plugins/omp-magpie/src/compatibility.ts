@@ -1,5 +1,5 @@
 export const MIN_OMP_VERSION = '18.4.4';
-export const VERIFIED_OMP_VERSION = '18.12.6';
+export const VERIFIED_OMP_VERSION = '19.8.2';
 
 const stableVersion = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const minimumParts = MIN_OMP_VERSION.split('.');

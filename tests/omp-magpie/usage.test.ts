@@ -20,6 +20,7 @@ function endpointResponse(
 ): Response {
   const path = new URL(String(url)).pathname;
   if (path.endsWith('/quotas')) return Response.json(quota);
+  if (path.endsWith('/accounts')) return Response.json({ data: [] });
   assert.ok(path.endsWith('/limit'), `unexpected usage request: ${path}`);
   return Response.json(budget);
 }
@@ -35,7 +36,8 @@ test('百分数保留超额及服务端时区，窗口标识不随 reset 变化'
   };
   const report = normalizeUsage(identity, quotas(card), undefined, 12);
   assert.equal(report.provider, identity.providerId);
-  assert.deepEqual(report.metadata, { accountId: identity.bindingId });
+  assert.equal(report.metadata?.accountId, identity.bindingId);
+  assert.doesNotMatch(JSON.stringify(report.metadata), /fixture-user/);
   const row = report.limits[0]!;
   assert.equal(row.scope.provider, identity.providerId);
   assert.deepEqual(row.amount, {
@@ -62,13 +64,10 @@ test('实际数量保留上游比例，缺省 amount 不伪造零', () => {
   const report = normalizeUsage(
     identity,
     quotas({
-      windows: [{ name: 'tokens', used: 20, remaining: 80, limit: 200, amount: 230, unit: 'tokens' }, {
-        name: 'custom',
-        used: 0,
-        remaining: 100,
-        limit: 5,
-        unit: 'seats',
-      }],
+      windows: [
+        { name: 'tokens', used: 20, remaining: 80, limit: 200, amount: 230, unit: 'tokens' },
+        { name: 'custom', used: 0, remaining: 100, limit: 5, unit: 'seats' },
+      ],
     }),
     undefined,
     0,
@@ -181,7 +180,7 @@ test('全部来源失败产生 unknown 诊断，非法额度形状不伪造读�
   assert.match(normalizeUsage(identity, [], undefined, 0).notes!.join(), /invalid response/);
 });
 
-function setup(apiKey: string | undefined = 'gateway-test-key') {
+function setup(apiKey: string | undefined = 'gateway-test-key', modelIds: readonly string[] = []) {
   const controller = new AbortController();
   let current: UsageBinding | undefined = {
     identity,
@@ -195,6 +194,7 @@ function setup(apiKey: string | undefined = 'gateway-test-key') {
     providerId: identity.providerId,
     current: () => current,
     check: input => check(input),
+    modelIds: () => modelIds,
   });
   return {
     controller,
@@ -210,6 +210,72 @@ function setup(apiKey: string | undefined = 'gateway-test-key') {
     },
   };
 }
+
+test('来源仅依据当前绑定的账号、卡片与完整路由证据展示', async () => {
+  const direct = { provider: 'codex', kind: 'account', on: true, pin: 'private-pin', models: [] };
+  const key = { provider: 'pi', kind: 'key', on: true, models: ['codex/gpt-test'] };
+  const card = { provider: 'pi/codex', kind: 'subscription', user: 'private-user', from: 'private-origin' };
+  for (
+    const [models, accounts, cards, expected] of [
+      [[], [direct], [], 'local account visible'],
+      [['codex/gpt-test'], [direct], [], 'local account visible'],
+      [['pi/codex/gpt-test'], [key], [card], 'remote subscription visible'],
+      [
+        ['codex/local', 'pi/codex/gpt-test'],
+        [direct, key],
+        [card],
+        ['local account visible', 'remote subscription visible'],
+      ],
+      [
+        ['office/codex/gpt-test'],
+        [{ ...key, provider: 'office' }],
+        [{ ...card, provider: 'office/codex' }],
+        'remote subscription visible',
+      ],
+      [['pi/codex/gpt-test'], [key], [{ ...card, error: 'unavailable' }], 'route only'],
+      [['pi/codex/gpt-test'], [key], [], 'route only'],
+      [['codex/gpt-test'], [direct, direct], [], 'local account visible'],
+      [['codex/gpt-test'], [{ ...direct, models: ['gpt-test'] }], [], 'local account visible'],
+      [['codex/gpt-test'], [{ ...direct, models: ['gpt-other'] }], [], 'route only'],
+      [['pi/codex/gpt-test'], [{ ...key, on: false }], [card], 'route only'],
+      [['pi/codex/gpt-test'], [{ ...key, models: null }], [card], 'route only'],
+      [['pi/codex/gpt-test'], [key, key], [card], 'remote subscription visible'],
+      [['pi/codex/gpt-test'], [key], [card, { ...card, user: 'another-user' }], 'remote subscription visible'],
+      [['codex/gpt-test'], [direct, key], [card], 'route only'],
+      [['pi/codex/gpt-test'], [{ ...key, models: ['codex/other'] }], [card], 'route only'],
+      [[], [], [], 'unknown'],
+    ] as const
+  ) {
+    const fixture = setup('gateway-test-key', models);
+    const report = await fixture.provider.fetchUsage(params, {
+      fetch: async (url, init) => {
+        const parsed = new URL(String(url));
+        assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer gateway-test-key');
+        if (parsed.pathname.endsWith('/accounts')) {
+          assert.equal(parsed.search, '?models=1');
+          return Response.json({ data: accounts });
+        }
+        return endpointResponse(url, quotas(...cards));
+      },
+    });
+    const sources = report!.notes!.filter(note => note.startsWith('Source: '));
+    assert.deepEqual(new Set(sources), new Set([expected].flat().map(value => `Source: ${value}`)));
+    assert.doesNotMatch(report!.notes!.join(), /private-pin|private-user|private-origin/);
+  }
+});
+
+test('来源接口权限失败不阻断额度或预算', async () => {
+  const fixture = setup('gateway-test-key', ['pi/codex/gpt-test']);
+  const report = await fixture.provider.fetchUsage(params, {
+    fetch: async url =>
+      new URL(String(url)).pathname.endsWith('/accounts')
+        ? new Response('', { status: 403 })
+        : endpointResponse(url, quotas({ windows: [{ used: 25 }] }), { limit: { tokenLimit: 10, tokens: 2 } }),
+  });
+  assert.deepEqual(report!.limits.map(row => row.amount.used), [25, 2]);
+  assert.match(report!.notes!.join(), /Account sources: permission denied/);
+  assert.match(report!.notes!.join(), /Source: route only/);
+});
 
 test('supports 同步筛选活动 API-key 绑定，凭据身份留给异步核对', () => {
   const fixture = setup();
@@ -308,7 +374,7 @@ test('keyless marker 只匹配本地绑定且不作为 Bearer，不沿用 previo
       return endpointResponse(url);
     },
   });
-  assert.deepEqual(paths, ['/prefix/v1/magpie/quotas']);
+  assert.deepEqual(paths, ['/prefix/v1/magpie/quotas', '/prefix/v1/magpie/accounts']);
   assert.equal(report!.limits[0]!.amount.used, undefined);
   assert.equal(report!.limits[0]!.status, 'unknown');
   assert.equal(setup().provider.supports!(input), false);
@@ -492,23 +558,26 @@ test('两个来源独立失败时保留成功读数与自然 reset，不回填�
 });
 
 test('额度或预算仍在途时换身份或撤销租约，整份迟到结果丢弃', async () => {
-  for (const blockedSource of ['quotas', 'limit']) {
+  for (const blockedSource of ['quotas', 'limit', 'accounts']) {
     for (const action of ['binding', 'lease', 'caller']) {
       const fixture = setup();
       const caller = new AbortController();
       const { promise: started, resolve: sourceStarted } = Promise.withResolvers<void>();
       const { promise: waiting, resolve: release } = Promise.withResolvers<void>();
-      const pending = fixture.provider.fetchUsage({ ...params, signal: caller.signal }, {
-        fetch: async url => {
-          if (new URL(String(url)).pathname.endsWith(`/${blockedSource}`)) {
-            sourceStarted();
-            await waiting;
-          }
-          return endpointResponse(url, quotas({ resets: { count: 3 }, windows: [{ used: 10 }] }), {
-            limit: { tokens: 2, tokenLimit: 10 },
-          });
+      const pending = fixture.provider.fetchUsage(
+        { ...params, signal: caller.signal },
+        {
+          fetch: async url => {
+            if (new URL(String(url)).pathname.endsWith(`/${blockedSource}`)) {
+              sourceStarted();
+              await waiting;
+            }
+            return endpointResponse(url, quotas({ resets: { count: 3 }, windows: [{ used: 10 }] }), {
+              limit: { tokens: 2, tokenLimit: 10 },
+            });
+          },
         },
-      });
+      );
       await started;
       if (action === 'binding') {
         fixture.current = {
